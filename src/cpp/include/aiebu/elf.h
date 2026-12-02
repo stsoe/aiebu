@@ -25,6 +25,9 @@ namespace ELFIO { class elfio; }
 namespace aiebu {
 
 class elf_reader;
+class patch_context;
+
+namespace detail { class patch_table; }
 
 ////////////////////////////////////////////////////////////////
 // aiebu::elf - read-side representation of an AIE ELF binary
@@ -324,6 +327,12 @@ public:
   clear_patch_points();
 
 private:
+  friend class patch_context;
+
+  // Permanent relocation table backing patch_context; built while parsing.
+  const detail::patch_table&
+  patch_table() const;
+
   std::unique_ptr<elf_reader> m_reader;
 };
 
