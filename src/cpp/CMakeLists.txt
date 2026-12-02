@@ -25,6 +25,8 @@ add_library(aiebu_library_objects OBJECT
   elf/elfwriter.cpp
   elf/coredump_elfwriter.cpp
   elf/elf_reader.cpp
+  elf/patch_table.cpp
+  elf/patch_context.cpp
   preprocessor/aie2/aie2_blob_preprocessor_input.cpp
   preprocessor/aie2/aie2_asm_preprocessor_input.cpp
   preprocessor/asm/asm_parser.cpp

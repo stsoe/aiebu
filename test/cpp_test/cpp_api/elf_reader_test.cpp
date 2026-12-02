@@ -24,12 +24,14 @@
 
 #include "aiebu/elf.h"
 #include "aiebu/aiebu_decompress.h"
+#include "aiebu/patch_context.h"
 
 #include <algorithm>
 #include <cstring>
 #include <fstream>
 #include <iostream>
 #include <map>
+#include <optional>
 #include <set>
 #include <sstream>
 #include <stdexcept>
@@ -300,6 +302,132 @@ test_patch_points(const aiebu::elf& e)
       ++bad;
 
   check(bad == 0, "patch-point group ids all appear in g2s");
+}
+
+// Section ids a ctrlpkt relocation in group gid can belong to: each ctrlpkt
+// section name without its trailing ".<group>" index.
+static std::vector<std::string>
+ctrlpkt_section_ids(const aiebu::elf& e, uint32_t gid)
+{
+  std::vector<std::string> ids;
+  e.for_each_ctrlpkt(gid, [&](const std::string& name, size_t) {
+    auto pos = name.rfind('.');
+    auto tail = pos == std::string::npos ? std::string() : name.substr(pos + 1);
+    bool numeric = !tail.empty() && tail.find_first_not_of("0123456789") == std::string::npos;
+    ids.push_back(numeric ? name.substr(0, pos) : name);
+  });
+  return ids;
+}
+
+// Find the reloc_id for a transitional patch point.  ctrlpkt points carry the
+// section id appended to their name; the new table keeps it separate.
+static std::optional<aiebu::reloc_id>
+resolve_patch_point(const aiebu::patch_context& ctx, const aiebu::elf& e,
+                    uint32_t gid, const aiebu::elf::patch_point& pp)
+{
+  if (pp.target_buf != aiebu::elf::buf_type::ctrlpkt)
+    return ctx.find(pp.arg_name, std::nullopt, pp.target_buf);
+
+  for (const auto& sec : ctrlpkt_section_ids(e, gid)) {
+    if (pp.arg_name.size() < sec.size() ||
+        pp.arg_name.compare(pp.arg_name.size() - sec.size(), sec.size(), sec) != 0)
+      continue;
+
+    auto name = pp.arg_name.substr(0, pp.arg_name.size() - sec.size());
+    if (auto id = ctx.find(name, std::nullopt, aiebu::elf::buf_type::ctrlpkt, sec))
+      return id;
+  }
+  return std::nullopt;
+}
+
+static bool
+is_patchable(aiebu::elf::patch_schema s)
+{
+  return s != aiebu::elf::patch_schema::uc_dma_remote_ptr &&
+         s != aiebu::elf::patch_schema::unknown;
+}
+
+// The permanent table behind patch_context must describe exactly the
+// relocations that get_patch_points() reports.
+static void
+test_patch_context(const aiebu::elf& e)
+{
+  std::cout << "\n-- patch_context --\n";
+
+  constexpr uint64_t ddr_bias = 0x80000000;
+  constexpr uint64_t addr = 0x123456789000;
+  size_t keys = 0, unresolved = 0, wrong_ranges = 0, raw_mismatch = 0, bad_unsupported = 0;
+
+  for (const auto& [gid, key_map] : e.get_patch_points()) {
+    aiebu::patch_context ctx{e, gid, ddr_bias};
+    check(ctx.expected_patch_count() == key_map.size(),
+          "group " + std::to_string(gid) + ": one reloc_id per patch-point key");
+
+    for (const auto& [key, pts] : key_map) {
+      ++keys;
+      const auto& first = pts.front();
+      auto id = resolve_patch_point(ctx, e, gid, first);
+      if (!id) {
+        ++unresolved;
+        continue;
+      }
+
+      uint64_t max_off = 0;
+      size_t writes = 0;
+      for (const auto& pp : pts) {
+        max_off = std::max(max_off, pp.section_offset);
+        writes += (pp.schema != aiebu::elf::patch_schema::scalar_32bit || pp.mask) ? 1 : 0;
+      }
+
+      // 8-byte aligned storage with headroom past the last site.
+      std::vector<uint64_t> a((max_off + 64) / 8 + 1, 0x5A5A5A5A5A5A5A5Aull);
+      auto b = a;
+      auto* abuf = reinterpret_cast<uint8_t*>(a.data());
+      auto* bbuf = reinterpret_cast<uint8_t*>(b.data());
+      auto size = a.size() * sizeof(uint64_t);
+
+      if (!is_patchable(first.schema)) {
+        try {
+          ctx.patch(*id, abuf, size, addr);
+          ++bad_unsupported;
+        }
+        catch (const std::runtime_error&) {}
+        continue;
+      }
+
+      auto res = ctx.patch(*id, abuf, size, addr);
+      size_t reported = 0;
+      for (auto r : res.ranges) {
+        (void)r;
+        ++reported;
+      }
+      if (reported != writes)
+        ++wrong_ranges;
+
+      // patch_raw has no section id, so it covers every buffer but ctrlpkt.
+      if (first.target_buf == aiebu::elf::buf_type::ctrlpkt)
+        continue;
+
+      auto raw = aiebu::patch_context::patch_raw(
+          bbuf, size, e, gid, first.arg_name, std::nullopt, addr, first.target_buf, ddr_bias);
+      if (!raw || std::memcmp(abuf, bbuf, size) != 0)
+        ++raw_mismatch;
+    }
+
+    check(!ctx.find("__no_such_argument__", std::nullopt, aiebu::elf::buf_type::ctrltext),
+          "group " + std::to_string(gid) + ": unknown argument misses");
+  }
+
+  std::cout << "  patch-point keys checked: " << keys << "\n";
+  check(unresolved == 0, "every patch-point key resolves in the patch table");
+  check(wrong_ranges == 0, "reported ranges match the number of writing sites");
+  check(raw_mismatch == 0, "patch_raw writes the same bytes as patch_context::patch");
+  check(bad_unsupported == 0, "unpatchable schemas throw");
+
+  uint8_t scratch[16] = {};
+  check(!aiebu::patch_context::patch_raw(scratch, sizeof(scratch), e, 0xDEADBEEF, "x", 0u,
+                                         addr, aiebu::elf::buf_type::ctrltext),
+        "patch_raw on a group without relocations returns nullopt");
 }
 
 static void
@@ -764,6 +892,7 @@ run(int argc, char** argv)
   test_pdi_symbols_crosscheck(e);
   test_has_pdi_value(e, expected_has_pdi);
   test_clear_patch_points(path);
+  test_patch_context(e);
   test_pdi_and_ctrlpkt_pm(e);
   test_buffer_accessors(e);
 

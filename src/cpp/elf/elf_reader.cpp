@@ -5,6 +5,7 @@
 #include "aiebu/detail/span.h"
 #include "aiebu/aiebu_decompress.h"
 #include "elf/aie_elf_constants.h"
+#include "elf/patch_table.h"
 
 #include "elfio/elfio.hpp"
 
@@ -321,6 +322,10 @@ public:
   // key-string = arg_name + to_string(buf_type), matching xrt_core::elf_patcher convention.
   std::map<uint32_t, std::map<std::string, std::vector<elf::patch_point>>>
     m_patch_points;
+
+  // Permanent relocation table consumed by aiebu::patch_context.  Built from
+  // the same relocations as m_patch_points but never released.
+  detail::patch_table m_patch_table;
 
   // rela->r_addend encoding for ABI version 1:
   //   bits [0:3]  = patching schema
@@ -1197,6 +1202,7 @@ public:
 
       elf::patch_point pp{argnm, schema, btype, offset, add_end_addr, mask};
       m_patch_points[grp_idx][make_key(argnm, btype)].push_back(std::move(pp));
+      m_patch_table.add(grp_idx, btype, {}, argnm, schema, {offset, add_end_addr, mask});
     }
   }
 
@@ -1536,6 +1542,7 @@ public:
       const auto&   ctrlcodes  = m_ctrlcodes_map[grp_idx];
       uint64_t      abs_offset = 0;
       elf::buf_type btype      = elf::buf_type::buf_type_count;
+      std::string   section_id;  // ctrlpkt only; names the section
 
       // A group's per-column ctrlcode buffers are concatenated into one
       // contiguous device BO, so a patch offset must be made absolute: the sum
@@ -1560,7 +1567,7 @@ public:
         // ctrlpkt sections stay distinct.
         abs_offset = rela->r_offset;
         btype      = elf::buf_type::ctrlpkt;
-        argnm     += strip_group_suffix(patch_sec_name);
+        section_id = strip_group_suffix(patch_sec_name);
       }
       else {
         // ctrltext: pages are padded to elf_page_size, so page N starts at
@@ -1579,8 +1586,12 @@ public:
       }
 
       auto [schema, add_end_addr] = decode_addend(rtype, rela->r_addend, abi_ver);
-      elf::patch_point pp{argnm, schema, btype, abs_offset, add_end_addr, 0};
-      m_patch_points[grp_idx][make_key(argnm, btype)].push_back(std::move(pp));
+      // The transitional patch-point key carries the section id appended to the
+      // argument name; the permanent table keeps them apart.
+      auto key_name = argnm + section_id;
+      elf::patch_point pp{key_name, schema, btype, abs_offset, add_end_addr, 0};
+      m_patch_points[grp_idx][make_key(key_name, btype)].push_back(std::move(pp));
+      m_patch_table.add(grp_idx, btype, section_id, argnm, schema, {abs_offset, add_end_addr, 0});
     }
   }
 
@@ -1936,6 +1947,9 @@ elf::copy_dump_buf(uint32_t id, aiebu::detail::span<std::byte> d) const
 
 const std::map<uint32_t, std::map<std::string, std::vector<elf::patch_point>>>&
 elf::get_patch_points() const { return m_reader->m_patch_points; }
+
+const detail::patch_table&
+elf::patch_table() const { return m_reader->m_patch_table; }
 
 void
 elf::clear_patch_points()
