@@ -401,6 +401,75 @@ test_repatch_restores_original_words()
   check(got.data == want.data, "re-patch of an argument equals a single patch of the new value");
 }
 
+// Reference for re-patching an argument, written the way the XRT patcher this
+// replaces did it: each site's original words are saved or restored right
+// before that site is written, one site after another.
+class legacy_site_order
+{
+  schema m_schema;
+  std::vector<uint64_t> m_offsets;
+  size_t m_words;
+  std::vector<std::vector<uint32_t>> m_saved;
+  std::vector<bool> m_cached;
+
+public:
+  legacy_site_order(schema s, std::vector<uint64_t> offsets, size_t words)
+    : m_schema(s)
+    , m_offsets(std::move(offsets))
+    , m_words(words)
+    , m_saved(m_offsets.size())
+    , m_cached(m_offsets.size(), false)
+  {}
+
+  void
+  patch(uint8_t* buf, uint64_t value)
+  {
+    for (size_t i = 0; i < m_offsets.size(); ++i) {
+      auto* site = buf + m_offsets[i];
+      if (!m_cached[i]) {
+        m_saved[i].resize(m_words);
+        std::memcpy(m_saved[i].data(), site, m_words * sizeof(uint32_t));
+        m_cached[i] = true;
+      }
+      else {
+        std::memcpy(site, m_saved[i].data(), m_words * sizeof(uint32_t));
+      }
+
+      oracle::apply(m_schema, site, value, 0, 0, 0);
+    }
+  }
+};
+
+// Sites whose descriptor windows overlap must be saved and restored in site
+// order, so a re-patch gives the same bytes the XRT patcher gave.
+static void
+expect_same_as_legacy_order(uint64_t off0, uint64_t off1, const std::string& what)
+{
+  constexpr size_t words = 9;  // shim_dma_base_addr descriptor window
+  auto t = two_site_table(schema::shim_dma_base_addr, off0, off1);
+  patch_context ctx{t.group(0), 0};
+  auto id = find_arg(ctx);
+  legacy_site_order legacy{schema::shim_dma_base_addr, {off0, off1}, words};
+
+  aligned_buf got{20};
+  aligned_buf want{20};
+  got.data.fill(0);
+  want.data.fill(0);
+  for (uint64_t value : {0x1000ull, 0x5000ull, 0x9000ull}) {
+    ctx.patch(id, got.data.data(), buf_size, value);
+    legacy.patch(want.data.data(), value);
+    check(got.data == want.data,
+          what + ": bytes after patching with 0x" + std::to_string(value));
+  }
+}
+
+static void
+test_overlapping_sites_follow_legacy_order()
+{
+  expect_same_as_legacy_order(8, 8, "identical offsets");
+  expect_same_as_legacy_order(8, 16, "partially overlapping windows");
+}
+
 // Internal addresses are patched once; no original is kept, so nothing is undone.
 static void
 test_non_arg_keeps_no_cache()
@@ -547,6 +616,7 @@ main()
     test_alignment_ignored_for_zero_mask();
     test_alignment_sites_disagree();
     test_repatch_restores_original_words();
+    test_overlapping_sites_follow_legacy_order();
     test_non_arg_keeps_no_cache();
     test_move_keeps_descriptor_cache();
     test_find();

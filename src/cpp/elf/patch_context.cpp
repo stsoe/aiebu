@@ -210,23 +210,27 @@ write_sites(const reloc_entry& e, uint8_t* buf, uint64_t addr, uint64_t ddr_bias
     write_site(e, s, buf, addr, ddr_bias);
 }
 
-std::vector<uint32_t>
-snapshot_words(const reloc_entry& e, const uint8_t* buf)
-{
-  auto n = detail::patch_words(e.schema);
-  std::vector<uint32_t> saved(e.sites.size() * n);
-  for (size_t i = 0; i < e.sites.size(); ++i)
-    std::memcpy(&saved[i * n], buf + e.sites[i].offset, n * sizeof(uint32_t));
-
-  return saved;
-}
-
+// Write every site of an argument that may be patched again.  Each site's
+// original descriptor words are saved just before its first write and put
+// back just before every later one.  This is done one site at a time, not for
+// all sites up front, to match the XRT patcher this replaces: when two sites
+// overlap, the words saved for the later site include the earlier site's write.
+// `saved` must already hold room for every site's words.
 void
-restore_words(const reloc_entry& e, uint8_t* buf, const std::vector<uint32_t>& saved)
+write_sites_cached(const reloc_entry& e, uint8_t* buf, uint64_t addr, uint64_t ddr_bias,
+                   std::vector<uint32_t>& saved, bool first)
 {
   auto n = detail::patch_words(e.schema);
-  for (size_t i = 0; i < e.sites.size(); ++i)
-    std::memcpy(buf + e.sites[i].offset, &saved[i * n], n * sizeof(uint32_t));
+  for (size_t i = 0; i < e.sites.size(); ++i) {
+    auto* site = buf + e.sites[i].offset;
+    auto* words = &saved[i * n];
+    if (first)
+      std::memcpy(words, site, n * sizeof(uint32_t));
+    else
+      std::memcpy(site, words, n * sizeof(uint32_t));
+
+    write_site(e, e.sites[i], buf, addr, ddr_bias);
+  }
 }
 
 // pl_ddr_64 only needs words [8],[9] of its window synced.
@@ -367,17 +371,24 @@ patch(reloc_id id, uint8_t* buf, size_t buf_size, uint64_t addr, bool is_arg)
   const auto& e = m_group->entries[idx];
   check_writable(e, buf, buf_size);
 
-  // The original descriptor words are what a later patch must start from, so
-  // capture them on the first patch and put them back before each later one.
+  // An argument can be patched again with a new address, so its original
+  // descriptor words are kept and restored (see write_sites_cached).  Internal
+  // addresses are patched once and need no such copy.
   if (is_arg) {
     auto it = m_bd_cache.find(idx);
-    if (it == m_bd_cache.end())
-      m_bd_cache.emplace(idx, snapshot_words(e, buf));
-    else
-      restore_words(e, buf, it->second);
+    auto first = it == m_bd_cache.end();
+    // Size the cache before it is inserted, so a failed allocation cannot leave
+    // an empty entry that a retry would take for a saved copy.
+    if (first)
+      it = m_bd_cache.emplace(idx, std::vector<uint32_t>(
+          e.sites.size() * detail::patch_words(e.schema))).first;
+
+    write_sites_cached(e, buf, addr, m_ddr_bias, it->second, first);
+  }
+  else {
+    write_sites(e, buf, addr, m_ddr_bias);
   }
 
-  write_sites(e, buf, addr, m_ddr_bias);
   return patch_result{patch_range_view{&e}};
 }
 
