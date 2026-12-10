@@ -147,6 +147,13 @@ public:
             std::string_view arg_name, std::optional<uint32_t> arg_index,
             uint64_t addr, elf::buf_type type, uint64_t ddr_bias = 0);
 
+  // Same, for a hand-built group (used by tests); a null group has no
+  // relocations.
+  static std::optional<patch_result>
+  patch_raw(uint8_t* buf, size_t buf_size, const detail::group_table* group,
+            std::string_view arg_name, std::optional<uint32_t> arg_index,
+            uint64_t addr, elf::buf_type type, uint64_t ddr_bias = 0);
+
 private:
   const detail::group_table* m_group;
   uint64_t m_ddr_bias;

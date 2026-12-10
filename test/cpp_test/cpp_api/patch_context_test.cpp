@@ -603,6 +603,152 @@ test_first_schema_wins()
   check(got.data == want.data, "a key keeps the schema of its first relocation");
 }
 
+////////////////////////////////////////////////////////////////
+// patch_raw: stateless find-and-write on a buffer the caller owns
+////////////////////////////////////////////////////////////////
+
+static std::optional<aiebu::patch_result>
+raw(const patch_table& t, uint8_t* buf, size_t size, std::string_view name,
+    std::optional<uint32_t> index, uint64_t addr, uint64_t bias = 0)
+{
+  return patch_context::patch_raw(buf, size, t.group(0), name, index, addr,
+                                  elf::buf_type::ctrltext, bias);
+}
+
+// Same bytes as the XRT encoders for every schema, with and without the bias.
+static void
+test_patch_raw_matches_oracle()
+{
+  const uint64_t biases[] = {0x80000000ull, 0};
+  for (auto s : supported)
+    for (auto bias : biases) {
+      auto t = two_site_table(s, 8, 96, 0x40);
+      aligned_buf got{30};
+      aligned_buf want{30};
+      auto res = raw(t, got.data.data(), buf_size, "arg", std::nullopt, 0x0000000123456780ull, bias);
+      for (uint64_t off : {8, 96})
+        oracle::apply(s, want.data.data() + off, 0x0000000123456780ull, 0x40, scalar_mask, bias);
+
+      check(res.has_value(), std::string("patch_raw resolves: ") + name_of(s));
+      check(got.data == want.data,
+            std::string("patch_raw oracle match: ") + name_of(s) + " bias=" + std::to_string(bias));
+    }
+}
+
+static void
+test_patch_raw_ranges_match_patch()
+{
+  for (auto s : supported) {
+    auto t = two_site_table(s, 8, 96);
+    patch_context ctx{t.group(0), 0};
+    aligned_buf a{31};
+    aligned_buf b{31};
+    auto via_ctx = ctx.patch(find_arg(ctx), a.data.data(), buf_size, 0x1000, false);
+    auto via_raw = raw(t, b.data.data(), buf_size, "arg", std::nullopt, 0x1000);
+
+    std::vector<aiebu::patch_range> want;
+    for (auto r : via_ctx.ranges)
+      want.push_back(r);
+
+    std::vector<aiebu::patch_range> got;
+    if (via_raw)
+      for (auto r : via_raw->ranges)
+        got.push_back(r);
+
+    bool same = got.size() == want.size();
+    for (size_t i = 0; same && i < got.size(); ++i)
+      same = got[i].offset == want[i].offset && got[i].size == want[i].size;
+
+    check(same, std::string("patch_raw reports the ranges patch() does: ") + name_of(s));
+  }
+}
+
+// A miss is not an error: nullopt, and the buffer is not touched.
+static void
+test_patch_raw_miss()
+{
+  auto t = two_site_table(schema::address_64, 0, 16);
+  aligned_buf buf{32};
+  aligned_buf orig{32};
+
+  check(!raw(t, buf.data.data(), buf_size, "missing", std::nullopt, 1), "patch_raw: unknown name misses");
+  check(!raw(t, buf.data.data(), buf_size, "missing", 7u, 1), "patch_raw: unknown name and index miss");
+  check(buf.data == orig.data, "patch_raw: a miss writes nothing");
+
+  patch_table empty;
+  check(!patch_context::patch_raw(buf.data.data(), buf_size, empty.group(5), "arg", 0u, 1,
+                                  elf::buf_type::ctrltext),
+        "patch_raw: a group without relocations misses");
+  check(!patch_context::patch_raw(buf.data.data(), buf_size,
+                                  static_cast<const aiebu::detail::group_table*>(nullptr), "arg",
+                                  0u, 1, elf::buf_type::ctrltext),
+        "patch_raw: a null group misses");
+}
+
+static void
+test_patch_raw_index_fallback()
+{
+  patch_table t;
+  t.add(0, elf::buf_type::ctrltext, {}, "1", schema::address_64, patch_site{16, 0, 0});
+  aligned_buf got{33};
+  auto res = raw(t, got.data.data(), buf_size, "not-the-name", 1u, 0x2000);
+  check(res.has_value(), "patch_raw: positional index fallback resolves");
+
+  aligned_buf want{33};
+  oracle::apply(schema::address_64, want.data.data() + 16, 0x2000, 0, 0, 0);
+  check(got.data == want.data, "patch_raw: positional index fallback writes the site");
+}
+
+// Failures are exceptions of the same kinds as patch(), and write nothing.
+static void
+test_patch_raw_failures()
+{
+  auto bounds = two_site_table(schema::address_64, 0, 100);
+  aligned_buf buf{34};
+  aligned_buf orig{34};
+  check(throws<std::out_of_range>(
+          [&] { raw(bounds, buf.data.data(), 107, "arg", std::nullopt, 0x1000); }),
+        "patch_raw: too small a buffer throws out_of_range");
+  check(buf.data == orig.data, "patch_raw: bounds failure writes nothing");
+
+  patch_table misaligned;
+  misaligned.add(0, elf::buf_type::ctrltext, {}, "arg", schema::scalar_32bit,
+                 patch_site{3, 0, scalar_mask});
+  check(throws<std::runtime_error>(
+          [&] { raw(misaligned, buf.data.data(), buf_size, "arg", std::nullopt, 1); }),
+        "patch_raw: misaligned scalar throws runtime_error");
+  check(buf.data == orig.data, "patch_raw: alignment failure writes nothing");
+  check(!throws<std::exception>(
+          [&] { raw(misaligned, buf.data.data() + 1, buf_size - 1, "arg", std::nullopt, 1); }),
+        "patch_raw: alignment is judged on the effective address");
+
+  for (auto s : {schema::uc_dma_remote_ptr, schema::unknown}) {
+    auto t = two_site_table(s, 0, 16);
+    aligned_buf fresh{36};
+    aligned_buf untouched{36};
+    check(throws<std::runtime_error>(
+            [&] { raw(t, fresh.data.data(), buf_size, "arg", std::nullopt, 1); }),
+          "patch_raw: unpatchable schema throws runtime_error");
+    check(fresh.data == untouched.data, "patch_raw: unpatchable schema writes nothing");
+  }
+}
+
+// No state is kept between calls: a second patch is not undone first.
+static void
+test_patch_raw_is_stateless()
+{
+  auto t = two_site_table(schema::shim_dma_base_addr, 8, 96);
+  aligned_buf got{35};
+  aligned_buf want{35};
+  raw(t, got.data.data(), buf_size, "arg", std::nullopt, 0x1000);
+  raw(t, got.data.data(), buf_size, "arg", std::nullopt, 0x5000);
+  for (uint64_t off : {8, 96}) {
+    oracle::apply(schema::shim_dma_base_addr, want.data.data() + off, 0x1000, 0, 0, 0);
+    oracle::apply(schema::shim_dma_base_addr, want.data.data() + off, 0x5000, 0, 0, 0);
+  }
+  check(got.data == want.data, "patch_raw patches accumulate: nothing is cached or restored");
+}
+
 int
 main()
 {
@@ -624,6 +770,12 @@ main()
     test_foreign_reloc_id_rejected();
     test_unsupported_schema();
     test_first_schema_wins();
+    test_patch_raw_matches_oracle();
+    test_patch_raw_ranges_match_patch();
+    test_patch_raw_miss();
+    test_patch_raw_index_fallback();
+    test_patch_raw_failures();
+    test_patch_raw_is_stateless();
   }
   catch (const std::exception& ex) {
     std::cerr << "Error: " << ex.what() << "\n";

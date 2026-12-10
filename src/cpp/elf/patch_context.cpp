@@ -398,7 +398,16 @@ patch_raw(uint8_t* buf, size_t buf_size, const elf& e, uint32_t grp_idx,
           std::string_view arg_name, std::optional<uint32_t> arg_index,
           uint64_t addr, elf::buf_type type, uint64_t ddr_bias)
 {
-  const auto* group = e.patch_table().group(grp_idx);
+  return patch_raw(buf, buf_size, e.patch_table().group(grp_idx), arg_name, arg_index,
+                   addr, type, ddr_bias);
+}
+
+std::optional<patch_result>
+patch_context::
+patch_raw(uint8_t* buf, size_t buf_size, const detail::group_table* group,
+          std::string_view arg_name, std::optional<uint32_t> arg_index,
+          uint64_t addr, elf::buf_type type, uint64_t ddr_bias)
+{
   if (!group)
     return std::nullopt;
 
